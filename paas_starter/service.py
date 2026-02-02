@@ -8,6 +8,7 @@ from fastapi import FastAPI, HTTPException, Header
 from pydantic import BaseModel, create_model
 from .auth import APIKeyManager
 from .metering import UsageTracker
+from .billing import BillingManager
 
 
 class PayAsYouGoService:
@@ -32,7 +33,8 @@ class PayAsYouGoService:
         function: Callable,
         price_per_call: float,
         db_path: str = "service.db",
-        rate_limit: int = 100  # requests per minute
+        rate_limit: int = 100,  # requests per minute
+        stripe_secret_key: str = None  # Optional: enables billing
     ):
         self.func = function
         self.price = price_per_call
@@ -41,6 +43,7 @@ class PayAsYouGoService:
         # Initialize components
         self.auth = APIKeyManager(db_path)
         self.meter = UsageTracker(db_path)
+        self.billing = BillingManager(db_path, stripe_secret_key) if stripe_secret_key else None
         
         # Build FastAPI app
         self.app = self._build_app()
@@ -126,6 +129,86 @@ class PayAsYouGoService:
         async def health():
             """Health check endpoint"""
             return {"status": "healthy", "function": self.func.__name__}
+        
+        # Billing endpoints (only if Stripe configured)
+        if self.billing:
+            @app.post("/billing/setup")
+            async def setup_billing(email: str, authorization: str = Header(None)):
+                """Set up Stripe customer for billing"""
+                if not authorization or not authorization.startswith("Bearer "):
+                    raise HTTPException(401, "Missing API key")
+                
+                api_key = authorization.replace("Bearer ", "")
+                customer_id = self.auth.validate_key(api_key)
+                
+                if not customer_id:
+                    raise HTTPException(401, "Invalid API key")
+                
+                try:
+                    stripe_customer_id = self.billing.create_customer(customer_id, email)
+                    return {
+                        "message": "Billing setup complete",
+                        "stripe_customer_id": stripe_customer_id
+                    }
+                except Exception as e:
+                    raise HTTPException(500, f"Billing setup failed: {str(e)}")
+            
+            @app.post("/billing/payment-method")
+            async def add_payment_method(
+                payment_method_id: str,
+                authorization: str = Header(None)
+            ):
+                """Add payment method from Stripe.js"""
+                if not authorization or not authorization.startswith("Bearer "):
+                    raise HTTPException(401, "Missing API key")
+                
+                api_key = authorization.replace("Bearer ", "")
+                customer_id = self.auth.validate_key(api_key)
+                
+                if not customer_id:
+                    raise HTTPException(401, "Invalid API key")
+                
+                try:
+                    result = self.billing.add_payment_method(customer_id, payment_method_id)
+                    return {
+                        "message": "Payment method added",
+                        **result
+                    }
+                except Exception as e:
+                    raise HTTPException(500, f"Failed to add payment method: {str(e)}")
+            
+            @app.get("/billing/invoices")
+            async def get_invoices(authorization: str = Header(None)):
+                """Get invoice history"""
+                if not authorization or not authorization.startswith("Bearer "):
+                    raise HTTPException(401, "Missing API key")
+                
+                api_key = authorization.replace("Bearer ", "")
+                customer_id = self.auth.validate_key(api_key)
+                
+                if not customer_id:
+                    raise HTTPException(401, "Invalid API key")
+                
+                invoices = self.billing.get_customer_invoices(customer_id)
+                return {"invoices": invoices}
+            
+            @app.post("/billing/webhook")
+            async def stripe_webhook(request: Dict):
+                """Handle Stripe webhooks (invoice.paid, etc.)"""
+                # Simplified - production needs signature verification
+                event_type = request.get("type")
+                
+                if event_type == "invoice.paid":
+                    invoice_id = request["data"]["object"]["id"]
+                    self.billing.update_invoice_status(invoice_id, "paid")
+                    return {"received": True}
+                
+                elif event_type == "invoice.payment_failed":
+                    invoice_id = request["data"]["object"]["id"]
+                    self.billing.update_invoice_status(invoice_id, "failed")
+                    return {"received": True}
+                
+                return {"received": True}
         
         return app
     
